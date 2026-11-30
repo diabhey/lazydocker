@@ -36,6 +36,11 @@ func (gui *Gui) getContainersPanel() *panels.SideListPanel[*commands.Container] 
 			GetMainTabs: func() []panels.MainTab[*commands.Container] {
 				return []panels.MainTab[*commands.Container]{
 					{
+						Key:    "netmap",
+						Title:  gui.Tr.LiveMapTitle,
+						Render: gui.renderContainerNetMap,
+					},
+					{
 						Key:    "logs",
 						Title:  gui.Tr.LogsTitle,
 						Render: gui.renderContainerLogsToMain,

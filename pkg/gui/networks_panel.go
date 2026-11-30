@@ -25,6 +25,11 @@ func (gui *Gui) getNetworksPanel() *panels.SideListPanel[*commands.Network] {
 						Title:  gui.Tr.ConfigTitle,
 						Render: gui.renderNetworkConfig,
 					},
+					{
+						Key:    "netmap",
+						Title:  gui.Tr.LiveMapTitle,
+						Render: gui.renderNetworkNetMap,
+					},
 				}
 			},
 			GetItemContextCacheKey: func(network *commands.Network) string {

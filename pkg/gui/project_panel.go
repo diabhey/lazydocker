@@ -21,6 +21,11 @@ func (gui *Gui) getProjectPanel() *panels.SideListPanel[*commands.Project] {
 			GetMainTabs: func() []panels.MainTab[*commands.Project] {
 				return []panels.MainTab[*commands.Project]{
 					{
+						Key:    "netmap",
+						Title:  gui.Tr.LiveMapTitle,
+						Render: gui.renderProjectNetMap,
+					},
+					{
 						Key:    "logs",
 						Title:  gui.Tr.LogsTitle,
 						Render: gui.renderAllLogs,

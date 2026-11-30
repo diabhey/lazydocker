@@ -23,6 +23,11 @@ func (gui *Gui) getServicesPanel() *panels.SideListPanel[*commands.Service] {
 			GetMainTabs: func() []panels.MainTab[*commands.Service] {
 				return []panels.MainTab[*commands.Service]{
 					{
+						Key:    "netmap",
+						Title:  gui.Tr.LiveMapTitle,
+						Render: gui.renderServiceNetMap,
+					},
+					{
 						Key:    "logs",
 						Title:  gui.Tr.LogsTitle,
 						Render: gui.renderServiceLogs,

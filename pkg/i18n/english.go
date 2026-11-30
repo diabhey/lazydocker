@@ -111,6 +111,7 @@ type TranslationSet struct {
 	SortContainersByState       string
 
 	LogsTitle                   string
+	LiveMapTitle                string
 	ConfigTitle                 string
 	EnvTitle                    string
 	DockerComposeConfigTitle    string
@@ -231,6 +232,7 @@ func englishSet() TranslationSet {
 		BulkCommandTitle:            "Bulk Command:",
 		ErrorTitle:                  "Error",
 		LogsTitle:                   "Logs",
+		LiveMapTitle:                "Live map",
 		ConfigTitle:                 "Config",
 		EnvTitle:                    "Env",
 		DockerComposeConfigTitle:    "Docker-Compose Config",

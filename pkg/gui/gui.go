@@ -45,6 +45,9 @@ type Gui struct {
 	Mutexes
 
 	Panels Panels
+
+	// live network map collector; samples only while the map is on screen
+	netMap *commands.NetMapCollector
 }
 
 type Panels struct {
@@ -149,6 +152,7 @@ func NewGui(log *logrus.Entry, dockerCommand *commands.DockerCommand, oSCommand 
 		statusManager: &statusManager{},
 		taskManager:   tasks.NewTaskManager(log, tr),
 		ErrorChan:     errorChan,
+		netMap:        commands.NewNetMapCollector(dockerCommand.Client, log),
 	}
 
 	deadlock.Opts.Disable = !gui.Config.Debug
@@ -184,6 +188,8 @@ func (gui *Gui) goEvery(interval time.Duration, function func() error) {
 func (gui *Gui) Run() error {
 	// closing our task manager which in turn closes the current task if there is any, so we aren't leaving processes lying around after closing lazydocker
 	defer gui.taskManager.Close()
+	// stops sampling and removes the network map's helper container
+	defer gui.netMap.Close()
 
 	g, err := gocui.NewGui(gocui.NewGuiOpts{
 		OutputMode:       gocui.OutputTrue,
