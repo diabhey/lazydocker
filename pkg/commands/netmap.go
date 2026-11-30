@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -37,6 +38,9 @@ const (
 	netMapProbeName  = "lazydocker-netmap-probe"
 	netMapProbeImage = "busybox:latest"
 	NetMapProbeLabel = "lazydocker.netmap.probe"
+	// each lazydocker gets its own helper, so quitting one doesn't pull the
+	// helper out from under another that is still open
+	netMapInstanceLabel = "lazydocker.netmap.instance"
 
 	netMapInterval  = time.Second
 	netMapIdleAfter = 5 * time.Second
@@ -643,6 +647,7 @@ type NetMapCollector struct {
 	prevDev      map[string][2]uint64
 	prevAt       time.Time
 	probeID      string
+	instance     string
 	probeFailed  error
 	samples      int
 }
@@ -652,6 +657,7 @@ func NewNetMapCollector(dockerClient *client.Client, log *logrus.Entry) *NetMapC
 		client:       dockerClient,
 		log:          log,
 		inspectCache: map[string]*netMapInspect{},
+		instance:     newInstanceID(),
 		nodes:        map[string]*NetMapNode{},
 		edges:        map[string]*NetMapEdge{},
 		prevConns:    map[connKey]bool{},
@@ -1124,7 +1130,7 @@ func (c *NetMapCollector) ensureProbe(ctx context.Context) error {
 	}
 	existing, err := c.client.ContainerList(ctx, container.ListOptions{
 		All:     true,
-		Filters: filters.NewArgs(filters.Arg("label", NetMapProbeLabel+"=true")),
+		Filters: filters.NewArgs(filters.Arg("label", netMapInstanceLabel+"="+c.instance)),
 	})
 	if err != nil {
 		return err
@@ -1143,14 +1149,14 @@ func (c *NetMapCollector) ensureProbe(ctx context.Context) error {
 	config := &container.Config{
 		Image:  netMapProbeImage,
 		Cmd:    []string{"sh", "-c", netMapProbeScript},
-		Labels: map[string]string{NetMapProbeLabel: "true"},
+		Labels: map[string]string{NetMapProbeLabel: "true", netMapInstanceLabel: c.instance},
 	}
 	hostConfig := &container.HostConfig{
 		PidMode:     "host",
 		NetworkMode: "host",
 		AutoRemove:  true,
 	}
-	created, err := c.client.ContainerCreate(ctx, config, hostConfig, nil, nil, netMapProbeName)
+	created, err := c.client.ContainerCreate(ctx, config, hostConfig, nil, nil, netMapProbeName+"-"+c.instance)
 	if errdefs.IsNotFound(err) {
 		pullCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
@@ -1160,7 +1166,7 @@ func (c *NetMapCollector) ensureProbe(ctx context.Context) error {
 		}
 		_, _ = io.Copy(io.Discard, reader)
 		reader.Close()
-		created, err = c.client.ContainerCreate(ctx, config, hostConfig, nil, nil, netMapProbeName)
+		created, err = c.client.ContainerCreate(ctx, config, hostConfig, nil, nil, netMapProbeName+"-"+c.instance)
 	}
 	if err != nil {
 		return err
@@ -1194,6 +1200,14 @@ func (c *NetMapCollector) exec(ctx context.Context, containerID string, cmd []st
 	var stdout bytes.Buffer
 	_, err = stdcopy.StdCopy(&stdout, io.Discard, attached.Reader)
 	return stdout.String(), err
+}
+
+func newInstanceID() string {
+	buf := make([]byte, 4)
+	if _, err := rand.Read(buf); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano()%1e8, 16)
+	}
+	return hex.EncodeToString(buf)
 }
 
 func publishedPorts(summary container.Summary) []string {

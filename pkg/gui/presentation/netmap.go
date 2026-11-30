@@ -248,7 +248,7 @@ func RenderNetMap(view NetMapView) string {
 	}
 	if snap == nil {
 		return "\n  " + paint(stLive, "●") + " starting the live network map…\n\n" +
-			paint(stMuted, "  The first sample starts a small helper container ("+"lazydocker-netmap-probe"+", busybox)\n  that reads each container's TCP socket table. It is removed when lazydocker exits.\n")
+			paint(stMuted, "  The first sample starts a small helper container (lazydocker-netmap-probe-…, busybox)\n  that reads each container's TCP and unix socket tables. It is removed when lazydocker exits.\n")
 	}
 
 	nodes, edges := filterMap(snap, view.Network)
