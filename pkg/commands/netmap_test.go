@@ -126,3 +126,42 @@ func TestClassifyServerThatStoppedListening(t *testing.T) {
 		assert.Equal(t, uint16(6379), info.Port)
 	}
 }
+
+// Taken from a live evaligator run: the dashboard container talks to the MCP
+// server over /mcp/live.sock on a shared volume. The server's ends of the
+// accepted connections show up in the client's /proc/net/unix.
+const liveUnixClient = `Num       RefCount Protocol Flags    Type St Inode Path
+00000000be8d0f7d: 00000003 00000000 00000000 0001 03 861901 /mcp/live.sock
+00000000539fe4a8: 00000003 00000000 00000000 0001 03 860702
+000000004785fe21: 00000003 00000000 00000000 0001 03 862004 /mcp/live.sock
+00000000aa000001: 00000002 00000000 00000000 0002 01 862100 /dev/log
+`
+
+const liveUnixServer = `Num       RefCount Protocol Flags    Type St Inode Path
+0000000014b79f12: 00000002 00000000 00010000 0001 01 690187 /mcp/live.sock
+`
+
+func TestParseUnix(t *testing.T) {
+	client := parseProbeSection(liveUnixClient)
+	assert.Len(t, client.Unix, 3, "datagram sockets are skipped")
+	assert.Empty(t, client.Sockets, "unix lines are not mistaken for TCP")
+	assert.False(t, client.HasDev, "unix lines are not mistaken for interfaces")
+
+	server := parseProbeSection(liveUnixServer)
+	assert.Equal(t, []string{"/mcp/live.sock"}, unixListeners(server.Unix))
+}
+
+func TestClassifyUnix(t *testing.T) {
+	volume := "/var/lib/docker/volumes/evaligator_live-socket/_data"
+	containers := []containerUnix{
+		{NodeID: "dashboard", Sockets: parseProbeSection(liveUnixClient).Unix, Mounts: []mountInfo{{Source: volume, Destination: "/mcp"}}},
+		{NodeID: "mcp-live", Sockets: parseProbeSection(liveUnixServer).Unix, Mounts: []mountInfo{{Source: volume, Destination: "/mcp"}}},
+		// an unrelated container that happens to listen on the same path
+		{NodeID: "decoy", Sockets: parseProbeSection(liveUnixServer).Unix, Mounts: []mountInfo{{Source: "/elsewhere", Destination: "/mcp"}}},
+	}
+	conns := classifyUnix(containers)
+	assert.Len(t, conns, 2)
+	for _, conn := range conns {
+		assert.Equal(t, unixConn{From: "dashboard", To: "mcp-live", Path: "/mcp/live.sock"}, conn)
+	}
+}

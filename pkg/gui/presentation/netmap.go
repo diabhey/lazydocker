@@ -370,7 +370,7 @@ func header(snap *commands.NetMapSnapshot, view NetMapView, nodes []commands.Net
 		paint(stEdgeConnecting, "──▶") + " no answer   " +
 		paint(stEdgeRecent, "──▶") + " just closed   " +
 		paint(stEdgeStale, "──▶") + " idle <30s   " +
-		paint(stMuted, "arrow = client → server:port") + "\n")
+		paint(stMuted, "arrow = client → server:port (unix = unix socket)") + "\n")
 	if snap.Warning != "" {
 		out.WriteString(" " + paint(stGone, "! "+snap.Warning) + "\n")
 	}
@@ -404,7 +404,7 @@ func renderGraph(nodes []*commands.NetMapNode, edges []commands.NetMapEdge, view
 		if byID[edge.From] == nil || byID[edge.To] == nil {
 			continue
 		}
-		label := ":" + strconv.Itoa(int(edge.Port))
+		label := portLabel(edge)
 		links = append(links, &link{edge: edge, from: edge.From, to: edge.To, state: edgeState(edge, view.Now), label: label})
 	}
 
@@ -964,10 +964,13 @@ func boxLines(node *commands.NetMapNode, view NetMapView) []string {
 	}
 	if node.NoProbe {
 		lines = append(lines, "sockets unreadable")
-	} else if len(node.Listening) > 0 {
+	} else if len(node.Listening)+len(node.UnixListening) > 0 {
 		var ports []string
 		for _, port := range node.Listening {
 			ports = append(ports, ":"+strconv.Itoa(int(port)))
+		}
+		for _, path := range node.UnixListening {
+			ports = append(ports, path[strings.LastIndex(path, "/")+1:])
 		}
 		lines = append(lines, "listens "+strings.Join(ports, " "))
 	} else {
@@ -1144,7 +1147,10 @@ func linkTable(snap *commands.NetMapSnapshot, nodes []commands.NetMapNode, edges
 			nameW, truncate(from, nameW),
 			paint(state, "──▶"),
 			nameW, truncate(to, nameW),
-			":"+strconv.Itoa(int(e.Port)), e.Established, e.NewConns, e.Closing, rate, shortDuration(view.Now.Sub(e.FirstSeen)))
+			portLabel(&e), e.Established, e.NewConns, e.Closing, rate, shortDuration(view.Now.Sub(e.FirstSeen)))
+		if e.Unix != "" {
+			row += paint(stMuted, "  "+e.Unix)
+		}
 		if e.Connecting > 0 {
 			row += paint(stEdgeConnecting, fmt.Sprintf("  %d waiting for answer", e.Connecting))
 		}
@@ -1159,6 +1165,14 @@ func linkTable(snap *commands.NetMapSnapshot, nodes []commands.NetMapNode, edges
 
 // ---------------------------------------------------------------------------
 // helpers
+
+// portLabel is ":5432" for TCP and "unix" for a unix-socket link.
+func portLabel(edge *commands.NetMapEdge) string {
+	if edge.Unix != "" {
+		return "unix"
+	}
+	return ":" + strconv.Itoa(int(edge.Port))
+}
 
 func truncate(s string, max int) string {
 	r := []rune(s)

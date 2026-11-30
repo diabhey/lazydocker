@@ -75,18 +75,21 @@ type NetMapNode struct {
 	IPs       []string
 	Networks  []string
 	Listening []uint16
-	Published []string
-	RxRate    float64 // bytes/s, all interfaces except lo
-	TxRate    float64
-	FirstSeen time.Time
-	GoneAt    time.Time // zero while running
-	Remotes   []string  // external node only: sample remote addresses
+	// unix socket paths it accepts connections on
+	UnixListening []string
+	Published     []string
+	RxRate        float64 // bytes/s, all interfaces except lo
+	TxRate        float64
+	FirstSeen     time.Time
+	GoneAt        time.Time // zero while running
+	Remotes       []string  // external node only: sample remote addresses
 }
 
 type NetMapEdge struct {
 	From        string
 	To          string
 	Port        uint16
+	Unix        string // socket path for a unix-socket link (Port is 0)
 	Established int
 	Closing     int // TIME_WAIT and friends: connections that just ended
 	Connecting  int // SYN_SENT / SYN_RECV: nobody answering yet
@@ -100,7 +103,14 @@ type NetMapEdge struct {
 }
 
 func (e *NetMapEdge) Key() string {
-	return fmt.Sprintf("%s>%s:%d", e.From, e.To, e.Port)
+	return edgeKey(e.From, e.To, e.Port, e.Unix)
+}
+
+func edgeKey(from, to string, port uint16, unixPath string) string {
+	if unixPath != "" {
+		return fmt.Sprintf("%s>%s:unix:%s", from, to, unixPath)
+	}
+	return fmt.Sprintf("%s>%s:%d", from, to, port)
 }
 
 type NetMapSnapshot struct {
@@ -223,8 +233,49 @@ func parseDevLine(line string) (iface string, rx, tx uint64, ok bool) {
 	return name, rx, tx, true
 }
 
+// unixSocket is one line of /proc/net/unix.
+type unixSocket struct {
+	Inode     uint64
+	Path      string
+	State     uint8
+	Listening bool
+}
+
+const (
+	unixAcceptCon = 0x10000 // __SO_ACCEPTCON: a listening socket
+	unixConnected = 0x03    // SS_CONNECTED
+)
+
+// parseUnixLine reads a stream or seqpacket socket from /proc/net/unix:
+// "Num: RefCount Protocol Flags Type St Inode [Path]".
+func parseUnixLine(line string) (unixSocket, bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 7 || !strings.HasSuffix(fields[0], ":") {
+		return unixSocket{}, false
+	}
+	if _, err := hex.DecodeString(strings.TrimSuffix(fields[0], ":")); err != nil || len(fields[0]) < 9 {
+		return unixSocket{}, false
+	}
+	flags, err1 := strconv.ParseUint(fields[3], 16, 32)
+	kind, err2 := strconv.ParseUint(fields[4], 16, 16)
+	state, err3 := strconv.ParseUint(fields[5], 16, 8)
+	inode, err4 := strconv.ParseUint(fields[6], 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil || err4 != nil {
+		return unixSocket{}, false
+	}
+	if kind != 1 && kind != 5 { // SOCK_STREAM, SOCK_SEQPACKET
+		return unixSocket{}, false
+	}
+	path := ""
+	if len(fields) > 7 {
+		path = strings.Join(fields[7:], " ")
+	}
+	return unixSocket{Inode: inode, Path: path, State: uint8(state), Listening: flags&unixAcceptCon != 0}, true
+}
+
 type probeResult struct {
 	Sockets []tcpSocket
+	Unix    []unixSocket
 	Rx, Tx  uint64
 	HasDev  bool
 	Missing bool
@@ -244,6 +295,10 @@ func parseProbeSection(text string) *probeResult {
 		}
 		if sock, ok := parseTCPLine(line); ok {
 			result.Sockets = append(result.Sockets, sock)
+			continue
+		}
+		if sock, ok := parseUnixLine(line); ok {
+			result.Unix = append(result.Unix, sock)
 			continue
 		}
 		if iface, rx, tx, ok := parseDevLine(line); ok {
@@ -466,6 +521,94 @@ func isHostRange(ip netip.Addr) bool {
 	return false
 }
 
+type mountInfo struct {
+	Source      string
+	Destination string
+}
+
+type containerUnix struct {
+	NodeID  string
+	Sockets []unixSocket
+	Mounts  []mountInfo
+}
+
+type unixConn struct {
+	From, To, Path string
+}
+
+// unixListeners returns the filesystem paths a container accepts unix
+// connections on. Abstract sockets (@name) never cross network namespaces.
+func unixListeners(sockets []unixSocket) []string {
+	var paths []string
+	for _, sock := range sockets {
+		if sock.Listening && sock.Path != "" && !strings.HasPrefix(sock.Path, "@") && !contains(paths, sock.Path) {
+			paths = append(paths, sock.Path)
+		}
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+// classifyUnix finds unix-socket connections between containers, keyed by
+// socket inode. When a client connects, the kernel creates the server's end
+// of the connection in the client's network namespace, under the listener's
+// path. So a connected socket in container C carrying a path that container X
+// listens on means C is a client of X.
+func classifyUnix(containers []containerUnix) map[uint64]unixConn {
+	listeners := map[string][]int{}
+	for i, cu := range containers {
+		for _, path := range unixListeners(cu.Sockets) {
+			listeners[path] = append(listeners[path], i)
+		}
+	}
+	conns := map[uint64]unixConn{}
+	for i, cu := range containers {
+		own := map[string]bool{}
+		for _, path := range unixListeners(cu.Sockets) {
+			own[path] = true
+		}
+		for _, sock := range cu.Sockets {
+			if sock.State != unixConnected || sock.Listening || sock.Path == "" || own[sock.Path] {
+				continue
+			}
+			var candidates []int
+			for _, j := range listeners[sock.Path] {
+				if j != i {
+					candidates = append(candidates, j)
+				}
+			}
+			if len(candidates) == 0 {
+				continue
+			}
+			server := candidates[0]
+			for _, j := range candidates {
+				if sharesSocketMount(containers[j], cu, sock.Path) {
+					server = j
+					break
+				}
+			}
+			conns[sock.Inode] = unixConn{From: cu.NodeID, To: containers[server].NodeID, Path: sock.Path}
+		}
+	}
+	return conns
+}
+
+// sharesSocketMount reports whether client mounts the volume or directory
+// that holds the server's socket.
+func sharesSocketMount(server, client containerUnix, path string) bool {
+	for _, mount := range server.Mounts {
+		if !strings.HasPrefix(path, strings.TrimSuffix(mount.Destination, "/")+"/") {
+			continue
+		}
+		for _, other := range client.Mounts {
+			if other.Source == mount.Source {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ---------------------------------------------------------------------------
 // collector
 
@@ -476,6 +619,7 @@ type netMapInspect struct {
 	Networks  []string
 	NetMode   string
 	StartedAt time.Time
+	Mounts    []mountInfo
 }
 
 type NetMapCollector struct {
@@ -494,6 +638,7 @@ type NetMapCollector struct {
 	nodes        map[string]*NetMapNode
 	edges        map[string]*NetMapEdge
 	prevConns    map[connKey]bool
+	prevUnix     map[uint64]bool
 	prevBytes    map[connKey]uint64
 	prevDev      map[string][2]uint64
 	prevAt       time.Time
@@ -510,6 +655,7 @@ func NewNetMapCollector(dockerClient *client.Client, log *logrus.Entry) *NetMapC
 		nodes:        map[string]*NetMapNode{},
 		edges:        map[string]*NetMapEdge{},
 		prevConns:    map[connKey]bool{},
+		prevUnix:     map[uint64]bool{},
 		prevBytes:    map[connKey]uint64{},
 		prevDev:      map[string][2]uint64{},
 	}
@@ -649,6 +795,7 @@ func (c *NetMapCollector) collect(parent context.Context) {
 	// nodes
 	dt := now.Sub(c.prevAt).Seconds()
 	tables := make([]containerSockets, 0, len(running))
+	unixTables := make([]containerUnix, 0, len(running))
 	for _, summary := range running {
 		node, ok := c.nodes[summary.ID]
 		if !ok {
@@ -698,6 +845,12 @@ func (c *NetMapCollector) collect(parent context.Context) {
 			c.prevDev[summary.ID] = [2]uint64{result.Rx, result.Tx}
 		}
 		tables = append(tables, containerSockets{NodeID: summary.ID, Sockets: result.Sockets})
+		node.UnixListening = unixListeners(result.Unix)
+		cu := containerUnix{NodeID: summary.ID, Sockets: result.Unix}
+		if info != nil {
+			cu.Mounts = info.Mounts
+		}
+		unixTables = append(unixTables, cu)
 	}
 	for id, node := range c.nodes {
 		if runningIDs[id] || node.Kind != NetMapContainerNode {
@@ -720,15 +873,15 @@ func (c *NetMapCollector) collect(parent context.Context) {
 		remotes                         []string
 	}
 	current := map[string]*agg{}
-	edgeOf := map[string][3]string{}
+	edgeOf := map[string]NetMapEdge{}
 	firstSample := c.samples == 0
 	for key, info := range conns {
-		edgeKey := fmt.Sprintf("%s>%s:%d", info.From, info.To, info.Port)
+		edgeKey := edgeKey(info.From, info.To, info.Port, "")
 		a, ok := current[edgeKey]
 		if !ok {
 			a = &agg{}
 			current[edgeKey] = a
-			edgeOf[edgeKey] = [3]string{info.From, info.To, strconv.Itoa(int(info.Port))}
+			edgeOf[edgeKey] = NetMapEdge{From: info.From, To: info.To, Port: info.Port}
 		}
 		switch info.Phase {
 		case phaseEstablished:
@@ -759,12 +912,31 @@ func (c *NetMapCollector) collect(parent context.Context) {
 	c.prevConns = newPrevConns
 	c.prevBytes = conntrack
 
+	unixConns := classifyUnix(unixTables)
+	for inode, info := range unixConns {
+		edgeKey := edgeKey(info.From, info.To, 0, info.Path)
+		a, ok := current[edgeKey]
+		if !ok {
+			a = &agg{}
+			current[edgeKey] = a
+			edgeOf[edgeKey] = NetMapEdge{From: info.From, To: info.To, Unix: info.Path}
+		}
+		a.est++
+		if !firstSample && !c.prevUnix[inode] {
+			a.fresh++
+		}
+	}
+	newPrevUnix := make(map[uint64]bool, len(unixConns))
+	for inode := range unixConns {
+		newPrevUnix[inode] = true
+	}
+	c.prevUnix = newPrevUnix
+
 	for edgeKey, a := range current {
 		edge, ok := c.edges[edgeKey]
-		ends := edgeOf[edgeKey]
 		if !ok {
-			port, _ := strconv.Atoi(ends[2])
-			edge = &NetMapEdge{From: ends[0], To: ends[1], Port: uint16(port), FirstSeen: now}
+			template := edgeOf[edgeKey]
+			edge = &NetMapEdge{From: template.From, To: template.To, Port: template.Port, Unix: template.Unix, FirstSeen: now}
 			c.edges[edgeKey] = edge
 		}
 		edge.Established, edge.Closing, edge.Connecting = a.est, a.closing, a.connecting
@@ -854,6 +1026,9 @@ func (c *NetMapCollector) inspect(ctx context.Context, id string) (*netMapInspec
 	if details.HostConfig != nil {
 		info.NetMode = string(details.HostConfig.NetworkMode)
 	}
+	for _, mount := range details.Mounts {
+		info.Mounts = append(info.Mounts, mountInfo{Source: mount.Source, Destination: mount.Destination})
+	}
 	if details.NetworkSettings != nil {
 		for name, endpoint := range details.NetworkSettings.Networks {
 			if endpoint == nil {
@@ -898,8 +1073,8 @@ func (c *NetMapCollector) readTables(ctx context.Context, running []container.Su
 			if info == nil || info.Pid <= 0 || strings.HasPrefix(info.NetMode, "container:") {
 				continue
 			}
-			fmt.Fprintf(&script, "echo '### %s'; if [ -d /proc/%d ]; then cat /proc/%d/net/tcp /proc/%d/net/tcp6 /proc/%d/net/dev 2>/dev/null; else echo MISSING; fi\n",
-				summary.ID, info.Pid, info.Pid, info.Pid, info.Pid)
+			fmt.Fprintf(&script, "echo '### %s'; if [ -d /proc/%d ]; then cat /proc/%d/net/tcp /proc/%d/net/tcp6 /proc/%d/net/unix /proc/%d/net/dev 2>/dev/null; else echo MISSING; fi\n",
+				summary.ID, info.Pid, info.Pid, info.Pid, info.Pid, info.Pid)
 		}
 		script.WriteString("touch /tmp/heartbeat\n")
 		script.WriteString("if [ \"$(cat /proc/sys/net/netfilter/nf_conntrack_acct 2>/dev/null)\" = 1 ]; then echo '### @conntrack'; cat /proc/net/nf_conntrack 2>/dev/null; fi\n")
@@ -934,7 +1109,7 @@ func (c *NetMapCollector) readTables(ctx context.Context, running []container.Su
 		if info != nil && strings.HasPrefix(info.NetMode, "container:") {
 			continue
 		}
-		out, err := c.exec(ctx, summary.ID, []string{"cat", "/proc/net/tcp", "/proc/net/tcp6", "/proc/net/dev"})
+		out, err := c.exec(ctx, summary.ID, []string{"cat", "/proc/net/tcp", "/proc/net/tcp6", "/proc/net/unix", "/proc/net/dev"})
 		if err != nil && out == "" {
 			continue
 		}
